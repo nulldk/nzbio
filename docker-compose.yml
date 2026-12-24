@@ -1,0 +1,26 @@
+services:
+  nzbio:
+    image: ghcr.io/nulldk/nzbio:latest
+    # Uncomment to build locally instead of pulling from GHCR:
+    # build: .
+    container_name: nzbio
+    restart: unless-stopped
+    ports:
+      - "8390:8390"
+    environment:
+      # Public configurable BYOK mode (open http://localhost:8390/configure)
+      PUBLIC_MODE: "1"
+      # Set your public HTTPS URL when behind a reverse proxy or Cloudflare Tunnel:
+      # PUBLIC_BASE_URL: "https://nzbio.example.com"
+      # Uncomment when connecting to local/LAN Prowlarr or NZBHydra2:
+      # ALLOW_PRIVATE_INDEXERS: "1"
+      # ALLOW_INSECURE_URLS: "1"
+      BIND_HOST: "0.0.0.0"
+      BIND_PORT: "8390"
+      CACHE_DIR: "/data/cache"
+      MALLOC_ARENA_MAX: "2"
+    volumes:
+      - nzbio_cache:/data/cache
+
+volumes:
+  nzbio_cache:
