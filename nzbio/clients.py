@@ -136,6 +136,34 @@ def extract_quota_headers(headers: dict[str, str]) -> dict[str, int]:
     return out
 
 
+def extract_quota_from_body(data: dict[str, Any]) -> dict[str, int]:
+    """Extract live API/grab counters from NNTmux/Newznab JSON body (e.g. DrunkenSlug newznab:apilimits)."""
+    raw_limits = data.get("newznab:apilimits") or data.get("apilimits")
+    if raw_limits is None:
+        channel = data.get("channel")
+        if isinstance(channel, dict):
+            raw_limits = channel.get("newznab:apilimits") or channel.get("apilimits")
+    if not isinstance(raw_limits, dict):
+        return {}
+    inner = raw_limits.get("@attributes")
+    source = inner if isinstance(inner, dict) else raw_limits
+    lowered = {str(k).lstrip("_").lower(): str(v) for k, v in source.items() if v is not None}
+    out: dict[str, int] = {}
+    api_cur = _parse_int_header(lowered, "apicurrent", "apihits")
+    api_lim = _parse_int_header(lowered, "apimax", "apilimit")
+    grab_cur = _parse_int_header(lowered, "grabcurrent", "grabs")
+    grab_lim = _parse_int_header(lowered, "grabmax", "grablimit")
+    if api_cur is not None:
+        out["api_current"] = api_cur
+    if api_lim is not None and api_lim > 0:
+        out["api_limit"] = api_lim
+    if grab_cur is not None:
+        out["grab_current"] = grab_cur
+    if grab_lim is not None and grab_lim > 0:
+        out["grab_limit"] = grab_lim
+    return out
+
+
 class RedirectBlockedError(UpstreamError):
     """Raised when an upstream attempts an HTTP redirect on a no-redirect fetch."""
 
@@ -1156,6 +1184,15 @@ class UpstreamClient:
                     raise UpstreamError("upstream returned invalid JSON") from exc
                 if not isinstance(parsed, dict):
                     raise UpstreamError("upstream JSON root must be an object")
+                body_quota = extract_quota_from_body(parsed)
+                if self._quota_store is not None and body_quota:
+                    self._quota_store.update_indexer_server_quota(
+                        indexer.quota_key(),
+                        api_current=body_quota.get("api_current"),
+                        api_limit=body_quota.get("api_limit"),
+                        grab_current=body_quota.get("grab_current"),
+                        grab_limit=body_quota.get("grab_limit"),
+                    )
                 items = parse_newznab_items(
                     parsed,
                     indexer_id=indexer.id,
