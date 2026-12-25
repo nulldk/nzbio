@@ -123,7 +123,7 @@ Create a secret config JSON (e.g. `config.json`, `chmod 600`):
 }
 ```
 
-> Legacy single-indexer configs using `"nzbgeek_apikey"` + `"nzbgeek_base_url"` remain 100% supported.
+> Legacy single-indexer configs using `"nzbgeek_apikey"` + `"nzbgeek_base_url"` remain 100% supported. Any server-side indexer entry can also set an optional `"proxy": "http://127.0.0.1:8080"` (HTTP CONNECT proxy, server-config only, never accepted via public URL parameters) to route that specific indexer through a dedicated egress proxy.
 
 Run the server:
 

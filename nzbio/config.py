@@ -111,6 +111,13 @@ class AddonConfig:
         for idx in self.indexers:
             if idx.apikey:
                 values.append(idx.apikey)
+            if idx.proxy:
+                values.append(idx.proxy)
+                parsed_proxy = urlsplit(idx.proxy)
+                if parsed_proxy.password:
+                    values.append(parsed_proxy.password)
+                if parsed_proxy.username:
+                    values.append(parsed_proxy.username)
         for server in self.nntp_servers:
             values.append(server)
             parsed = urlsplit(server)
@@ -213,6 +220,7 @@ def load_config(
                     entry,
                     allow_http=resolved_allow_insecure,
                     legacy_default=(i == 0 and len(raw_indexers) == 1 and not nzbgeek_apikey),
+                    allow_proxy=True,
                 )
             )
     if nzbgeek_apikey:

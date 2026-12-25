@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import email.utils
 import http.client
 import json
@@ -622,7 +623,7 @@ def parse_newznab_xml(
 
 
 class _HttpConnPool:
-    """Thread-safe pool of direct-egress HTTP/1.1 keep-alive connections (never uses proxies)."""
+    """Thread-safe pool of HTTP/1.1 keep-alive connections (direct by default, optional per-indexer HTTP proxy)."""
 
     def __init__(
         self,
@@ -638,11 +639,11 @@ class _HttpConnPool:
         self._max_idle_seconds = max_idle_seconds
         self._lock = threading.Lock()
         self._pools: dict[
-            tuple[str, str, int], queue.LifoQueue[tuple[http.client.HTTPConnection, float]]
+            tuple[str, str, int, str], queue.LifoQueue[tuple[http.client.HTTPConnection, float]]
         ] = {}
 
     def _queue_for(
-        self, origin: tuple[str, str, int]
+        self, origin: tuple[str, str, int, str]
     ) -> queue.LifoQueue[tuple[http.client.HTTPConnection, float]]:
         with self._lock:
             q = self._pools.get(origin)
@@ -668,7 +669,34 @@ class _HttpConnPool:
                 continue
             return conn
 
-    def _open(self, scheme: str, host: str, port: int) -> http.client.HTTPConnection:
+    @staticmethod
+    def _proxy_auth_header(parsed_proxy: urllib.parse.SplitResult) -> dict[str, str]:
+        if parsed_proxy.username is None and parsed_proxy.password is None:
+            return {}
+        user = urllib.parse.unquote(parsed_proxy.username or "")
+        pwd = urllib.parse.unquote(parsed_proxy.password or "")
+        token = base64.b64encode(f"{user}:{pwd}".encode("utf-8")).decode("ascii")
+        return {"Proxy-Authorization": f"Basic {token}"}
+
+    def _open(
+        self, scheme: str, host: str, port: int, proxy_url: str = ""
+    ) -> http.client.HTTPConnection:
+        if proxy_url:
+            parsed_proxy = urllib.parse.urlsplit(proxy_url)
+            proxy_host = parsed_proxy.hostname
+            proxy_port = parsed_proxy.port or 8080
+            if not proxy_host:
+                raise UpstreamError("invalid indexer proxy URL")
+            if scheme == "https":
+                conn = http.client.HTTPSConnection(
+                    proxy_host, proxy_port, timeout=self._timeout, context=self._ssl_context
+                )
+                tunnel_headers = self._proxy_auth_header(parsed_proxy)
+                conn.set_tunnel(host, port, headers=tunnel_headers or None)
+                return conn
+            if scheme == "http":
+                return http.client.HTTPConnection(proxy_host, proxy_port, timeout=self._timeout)
+            raise UpstreamError(f"unsupported URL scheme: {scheme}")
         if scheme == "https":
             return http.client.HTTPSConnection(
                 host, port, timeout=self._timeout, context=self._ssl_context
@@ -687,6 +715,7 @@ class _HttpConnPool:
         error_prefix: str = "upstream",
         max_redirects: int = 3,
         require_public_host: bool = False,
+        proxy_url: str = "",
     ) -> bytes:
         payload, _ = self.get_bytes_with_headers(
             url,
@@ -696,6 +725,7 @@ class _HttpConnPool:
             error_prefix=error_prefix,
             max_redirects=max_redirects,
             require_public_host=require_public_host,
+            proxy_url=proxy_url,
         )
         return payload
 
@@ -710,6 +740,7 @@ class _HttpConnPool:
         max_redirects: int = 3,
         require_public_host: bool = False,
         quota_scope: str = "api",
+        proxy_url: str = "",
     ) -> tuple[bytes, dict[str, str]]:
         current_url = url
         for _hop in range(max_redirects + 1):
@@ -727,11 +758,15 @@ class _HttpConnPool:
             path = parsed.path or "/"
             if parsed.query:
                 path = f"{path}?{parsed.query}"
-            origin = (scheme, host, port)
+            origin = (scheme, host, port, proxy_url)
             q = self._queue_for(origin)
 
             req_headers = dict(headers)
             req_headers["Connection"] = "keep-alive"
+            request_target = path
+            if proxy_url and scheme == "http":
+                request_target = current_url
+                req_headers.update(self._proxy_auth_header(urllib.parse.urlsplit(proxy_url)))
 
             redirect_target: str | None = None
             retried_429 = False
@@ -742,9 +777,9 @@ class _HttpConnPool:
                     conn = self._checkout(q)
                     reused = conn is not None
                 if conn is None:
-                    conn = self._open(scheme, host, port)
+                    conn = self._open(scheme, host, port, proxy_url=proxy_url)
                 try:
-                    conn.request("GET", path, headers=req_headers)
+                    conn.request("GET", request_target, headers=req_headers)
                     resp = conn.getresponse()
                 except (http.client.HTTPException, OSError, TimeoutError) as exc:
                     try:
@@ -1086,6 +1121,7 @@ class UpstreamClient:
                     error_prefix="upstream",
                     require_public_host=enforce_public,
                     quota_scope="api",
+                    proxy_url=indexer.proxy,
                 )
             except IndexerQuotaError as exc:
                 self._record_quota_error(indexer, exc)
@@ -1434,6 +1470,7 @@ class UpstreamClient:
                 error_prefix="nzb download",
                 require_public_host=enforce_public,
                 quota_scope="grab",
+                proxy_url=indexer.proxy,
             )
         except IndexerQuotaError as exc:
             self._record_quota_error(indexer, exc)
@@ -1475,6 +1512,7 @@ class UpstreamClient:
                     daily_grab_limit=indexer.daily_grab_limit,
                     health_mode=indexer.health_mode,
                     allow_prewarm=indexer.allow_prewarm,
+                    proxy=indexer.proxy,
                 ),
                 {"t": "movie", "imdbid": "0133093"},
                 require_public=require_public,

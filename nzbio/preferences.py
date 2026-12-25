@@ -269,6 +269,25 @@ def normalize_indexer_url(raw: str, *, allow_http: bool = False) -> str:
     return value
 
 
+def normalize_proxy_url(raw: str) -> str:
+    """Validate an optional per-indexer HTTP CONNECT proxy URL (server-side config only)."""
+    value = raw.strip()
+    if not value:
+        return ""
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        raise ConfigParseError("indexer proxy must be a valid http://host:port URL")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ConfigParseError("indexer proxy must not include path, query, or fragment")
+    try:
+        port = parsed.port or 8080
+    except ValueError as exc:
+        raise ConfigParseError("indexer proxy port out of range") from exc
+    if port < 1 or port > 65535:
+        raise ConfigParseError("indexer proxy port out of range")
+    return value.rstrip("/")
+
+
 def validate_nntp_url(raw: str) -> str:
     value = raw.strip()
     if not _NNTP_SCHEME_RE.match(value):
@@ -355,6 +374,7 @@ class IndexerConfig:
     daily_grab_limit: int = 0
     health_mode: str = "auto"
     allow_prewarm: bool | None = None
+    proxy: str = ""
 
     @property
     def api_endpoint(self) -> str:
@@ -443,6 +463,7 @@ class IndexerConfig:
         *,
         allow_http: bool = False,
         legacy_default: bool = False,
+        allow_proxy: bool = False,
     ) -> IndexerConfig:
         raw_preset_key = str(raw.get("preset") or "").strip().lower()
         explicit_preset: IndexerPreset | None = None
@@ -515,6 +536,11 @@ class IndexerConfig:
         else:
             allow_prewarm = _parse_bool_flag(str(raw_pw), "allow_prewarm")
 
+        raw_proxy = str(raw.get("proxy") or "").strip()
+        if raw_proxy and not allow_proxy:
+            raise ConfigParseError("indexer proxy is only supported in server configuration")
+        proxy = normalize_proxy_url(raw_proxy) if raw_proxy else ""
+
         idx_id = str(raw.get("id") or "").strip() or make_indexer_id(
             url, name, legacy_default=legacy_default
         )
@@ -532,6 +558,7 @@ class IndexerConfig:
             daily_grab_limit=daily_grab_limit,
             health_mode=raw_hm,
             allow_prewarm=allow_prewarm,
+            proxy=proxy,
         )
 
 
