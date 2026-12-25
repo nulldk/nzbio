@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 import zlib
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -21,12 +22,15 @@ CINEMETA_TTL_SECONDS = 7 * 24 * 3600
 SEARCH_TTL_SECONDS = 28 * 3600
 MAX_PREWARM_SEARCH_TTL_SECONDS = 14 * 24 * 3600
 HANDLE_TTL_SECONDS = 72 * 3600
-BLOB_TTL_SECONDS = 14 * 24 * 3600
+BLOB_TTL_SECONDS = 30 * 24 * 3600
+GRAB_GUARD_TTL_SECONDS = 30 * 24 * 3600
 HEALTH_ALIVE_TTL_SECONDS = 7 * 24 * 3600
 HEALTH_DEAD_TTL_SECONDS = 365 * 24 * 3600
 HEALTH_DEAD_RECENT_TTL_SECONDS = 2 * 3600
 HEALTH_RECENT_AGE_SECONDS = 6 * 3600
 MEDIA_INFO_TTL_SECONDS = 14 * 24 * 3600
+ROLLING_QUOTA_WINDOW_SECONDS = 24 * 3600
+SERVER_QUOTA_HEADER_TTL_SECONDS = 600.0
 HEALTH_KEY_PREFIX = "v5:"
 
 
@@ -150,6 +154,12 @@ class CacheStore:
             f"{HEALTH_KEY_PREFIX}{health_namespace}:" if health_namespace else HEALTH_KEY_PREFIX
         )
         self._lock = threading.RLock()
+        self._quota_lock = threading.Lock()
+        self._usage_mem: dict[tuple[str, str], deque[float]] = {}
+        self._cooldowns_mem: dict[tuple[str, str], tuple[float, str]] = {}
+        self._server_quota_mem: dict[str, dict[str, Any]] = {}
+        self._grab_guard_lock = threading.Lock()
+        self._grab_guard_mem: dict[str, float] = {}
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self._blobs_dir.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
@@ -210,6 +220,28 @@ class CacheStore:
                     payload_json TEXT NOT NULL,
                     expires_at REAL NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS indexer_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    quota_key TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    ts REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_indexer_usage_lookup
+                    ON indexer_usage (quota_key, kind, ts);
+                CREATE TABLE IF NOT EXISTS indexer_cooldowns (
+                    quota_key TEXT NOT NULL,
+                    scope TEXT NOT NULL,
+                    until_ts REAL NOT NULL,
+                    reason TEXT NOT NULL,
+                    PRIMARY KEY (quota_key, scope)
+                );
+                CREATE TABLE IF NOT EXISTS nzb_grab_guard (
+                    grab_key TEXT PRIMARY KEY,
+                    grabbed_at REAL NOT NULL,
+                    expires_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_nzb_grab_guard_exp
+                    ON nzb_grab_guard (expires_at);
                 """
             )
             # Reclaim disk space from legacy inline nzb_blobs table (pre-file-backed cache).
@@ -224,6 +256,7 @@ class CacheStore:
             # Purge legacy pre-v5 health rows and expired rows, while preserving permanent v5 dead
             # entries across restarts (v5 only stores definitive 430 / unstreamable rejections).
             now = self._clock()
+            cutoff_24h = now - ROLLING_QUOTA_WINDOW_SECONDS
             self._conn.execute(
                 "DELETE FROM nzb_health WHERE nzb_id NOT LIKE ? OR expires_at <= ?",
                 (f"{HEALTH_KEY_PREFIX}%", now),
@@ -231,11 +264,37 @@ class CacheStore:
             self._conn.execute(
                 "DELETE FROM search_cache WHERE payload_json = '[]' OR cache_key LIKE 'search:%' OR cache_key LIKE 'search2:%'"
             )
+            self._conn.execute("DELETE FROM indexer_usage WHERE ts <= ?", (cutoff_24h,))
+            self._conn.execute("DELETE FROM indexer_cooldowns WHERE until_ts <= ?", (now,))
+            self._conn.execute("DELETE FROM nzb_grab_guard WHERE expires_at <= ?", (now,))
             self._conn.commit()
             row = self._conn.execute(
                 "SELECT COALESCE(SUM(size_bytes), 0) AS total FROM nzb_blob_index"
             ).fetchone()
             self._total_blob_bytes = int(row["total"]) if row is not None else 0
+            # Hydrate in-memory quota/cooldown/grab-guard tables once at startup for O(1) hot checks.
+            usage_rows = self._conn.execute(
+                "SELECT quota_key, kind, ts FROM indexer_usage WHERE ts > ? ORDER BY ts ASC",
+                (cutoff_24h,),
+            ).fetchall()
+            cd_rows = self._conn.execute(
+                "SELECT quota_key, scope, until_ts, reason FROM indexer_cooldowns WHERE until_ts > ?",
+                (now,),
+            ).fetchall()
+            with self._quota_lock:
+                for urow in usage_rows:
+                    key = (str(urow["quota_key"]), str(urow["kind"]))
+                    self._usage_mem.setdefault(key, deque()).append(float(urow["ts"]))
+                for crow in cd_rows:
+                    key = (str(crow["quota_key"]), str(crow["scope"]))
+                    self._cooldowns_mem[key] = (float(crow["until_ts"]), str(crow["reason"]))
+            guard_rows = self._conn.execute(
+                "SELECT grab_key, expires_at FROM nzb_grab_guard WHERE expires_at > ?",
+                (now,),
+            ).fetchall()
+            with self._grab_guard_lock:
+                for grow in guard_rows:
+                    self._grab_guard_mem[str(grow["grab_key"])] = float(grow["expires_at"])
 
     def close(self) -> None:
         with self._lock:
@@ -288,6 +347,25 @@ class CacheStore:
                 self._conn.commit()
                 return None
             return json.loads(row["payload_json"])
+
+    def get_search_many(self, cache_keys: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Batch-load non-expired search cache entries in a single SQLite SELECT."""
+        if not cache_keys:
+            return {}
+        now = self._clock()
+        unique_keys = list(dict.fromkeys(cache_keys))
+        found: dict[str, list[dict[str, Any]]] = {}
+        with self._lock:
+            placeholders = ",".join("?" for _ in unique_keys)
+            rows = self._conn.execute(
+                f"SELECT cache_key, payload_json, expires_at FROM search_cache WHERE cache_key IN ({placeholders})",
+                unique_keys,
+            ).fetchall()
+            for row in rows:
+                if float(row["expires_at"]) <= now:
+                    continue
+                found[str(row["cache_key"])] = json.loads(row["payload_json"])
+        return found
 
     def set_search(
         self, cache_key: str, items: list[dict[str, Any]], ttl_seconds: int = SEARCH_TTL_SECONDS
@@ -417,6 +495,71 @@ class CacheStore:
             (self._blobs_dir / filename).unlink()
         except OSError:
             pass
+
+    def has_nzb_blob_many(self, nzb_ids: list[str]) -> set[str]:
+        """Batch-check which nzb_ids already have a non-expired cached NZB blob (no disk reads)."""
+        if not nzb_ids:
+            return set()
+        now = self._clock()
+        unique_ids = list(dict.fromkeys(nzb_ids))
+        found: set[str] = set()
+        with self._lock:
+            for start in range(0, len(unique_ids), 400):
+                chunk = unique_ids[start : start + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = self._conn.execute(
+                    f"SELECT nzb_id, expires_at FROM nzb_blob_index WHERE nzb_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    if float(row["expires_at"]) > now:
+                        found.add(str(row["nzb_id"]))
+        return found
+
+    def get_nzb_blob_compat(self, storage_nzb_id: str, raw_nzb_id: str = "") -> bytes | None:
+        """Read cached NZB blob by storage key, falling back to legacy un-namespaced raw_nzb_id."""
+        blob = self.get_nzb_blob(storage_nzb_id)
+        if blob is None and raw_nzb_id and raw_nzb_id != storage_nzb_id:
+            blob = self.get_nzb_blob(raw_nzb_id)
+        return blob
+
+    def was_nzb_grabbed(self, indexer_fp: str, raw_nzb_id: str) -> bool:
+        """O(1) in-memory check whether this (indexer, nzb_id) was already grabbed within the guard window."""
+        key = f"{indexer_fp}:{raw_nzb_id}"
+        now = self._clock()
+        with self._grab_guard_lock:
+            exp = self._grab_guard_mem.get(key)
+            if exp is None:
+                return False
+            if exp <= now:
+                del self._grab_guard_mem[key]
+                return False
+            return True
+
+    def mark_nzb_grabbed(
+        self,
+        indexer_fp: str,
+        raw_nzb_id: str,
+        ttl_seconds: int = GRAB_GUARD_TTL_SECONDS,
+    ) -> None:
+        """Persist a 30-day anti-regrab record for (indexer, raw_nzb_id) independent of health namespace."""
+        key = f"{indexer_fp}:{raw_nzb_id}"
+        now = self._clock()
+        expires_at = now + ttl_seconds
+        with self._grab_guard_lock:
+            self._grab_guard_mem[key] = expires_at
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO nzb_grab_guard (grab_key, grabbed_at, expires_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(grab_key) DO UPDATE SET
+                    grabbed_at = excluded.grabbed_at,
+                    expires_at = MAX(nzb_grab_guard.expires_at, excluded.expires_at)
+                """,
+                (key, now, expires_at),
+            )
+            self._conn.commit()
 
     def get_nzb_blob(self, nzb_id: str) -> bytes | None:
         now = self._clock()
@@ -657,3 +800,201 @@ class CacheStore:
                 (nzb_id, encoded, expires_at),
             )
             self._conn.commit()
+
+    def _prune_usage_locked(self, key: tuple[str, str], now: float) -> deque[float]:
+        dq = self._usage_mem.get(key)
+        if dq is None:
+            return deque()
+        cutoff = now - ROLLING_QUOTA_WINDOW_SECONDS
+        while dq and dq[0] <= cutoff:
+            dq.popleft()
+        return dq
+
+    def can_use_indexer(
+        self,
+        quota_key: str,
+        *,
+        kind: str,
+        daily_limit: int = 0,
+    ) -> tuple[bool, str]:
+        """O(1) in-memory check for indexer cooldowns, rolling 24h limits, and server-reported quotas."""
+        now = self._clock()
+        with self._quota_lock:
+            for scope in ("auth", kind):
+                cd = self._cooldowns_mem.get((quota_key, scope))
+                if cd is not None:
+                    until_ts, reason = cd
+                    if until_ts > now:
+                        return False, reason or f"{scope}_cooldown"
+                    del self._cooldowns_mem[(quota_key, scope)]
+
+            if daily_limit > 0:
+                dq = self._prune_usage_locked((quota_key, kind), now)
+                if len(dq) >= daily_limit:
+                    return False, f"daily_{kind}_limit_reached"
+
+            srv = self._server_quota_mem.get(quota_key)
+            if srv is not None and (now - float(srv.get("updated_at", 0.0))) <= SERVER_QUOTA_HEADER_TTL_SECONDS:
+                cur_val = srv.get(f"{kind}_current")
+                lim_val = srv.get(f"{kind}_limit")
+                if (
+                    isinstance(cur_val, int)
+                    and isinstance(lim_val, int)
+                    and lim_val > 0
+                    and cur_val >= lim_val
+                ):
+                    return False, f"server_{kind}_limit_reached"
+        return True, ""
+
+    def remaining_quota(
+        self,
+        quota_key: str,
+        *,
+        kind: str,
+        daily_limit: int = 0,
+    ) -> int | None:
+        """Return remaining rolling 24h quota for an indexer (None if unlimited)."""
+        now = self._clock()
+        with self._quota_lock:
+            rem: int | None = None
+            if daily_limit > 0:
+                dq = self._prune_usage_locked((quota_key, kind), now)
+                rem = max(0, daily_limit - len(dq))
+            srv = self._server_quota_mem.get(quota_key)
+            if srv is not None and (now - float(srv.get("updated_at", 0.0))) <= SERVER_QUOTA_HEADER_TTL_SECONDS:
+                cur_val = srv.get(f"{kind}_current")
+                lim_val = srv.get(f"{kind}_limit")
+                if isinstance(cur_val, int) and isinstance(lim_val, int) and lim_val > 0:
+                    srv_rem = max(0, lim_val - cur_val)
+                    rem = srv_rem if rem is None else min(rem, srv_rem)
+            return rem
+
+    def record_indexer_usage(
+        self, quota_key: str, *, kind: str, count: int = 1, persist: bool = True
+    ) -> int:
+        """Record an outbound API hit or NZB grab in memory (and SQLite when limited/persisted)."""
+        if count <= 0:
+            return 0
+        now = self._clock()
+        with self._quota_lock:
+            key = (quota_key, kind)
+            dq = self._usage_mem.setdefault(key, deque())
+            cutoff = now - ROLLING_QUOTA_WINDOW_SECONDS
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            for _ in range(count):
+                dq.append(now)
+            total = len(dq)
+            srv = self._server_quota_mem.get(quota_key)
+            if srv is not None and isinstance(srv.get(f"{kind}_current"), int):
+                srv[f"{kind}_current"] = int(srv[f"{kind}_current"]) + count
+        if persist:
+            with self._lock:
+                if count == 1:
+                    self._conn.execute(
+                        "INSERT INTO indexer_usage (quota_key, kind, ts) VALUES (?, ?, ?)",
+                        (quota_key, kind, now),
+                    )
+                else:
+                    self._conn.executemany(
+                        "INSERT INTO indexer_usage (quota_key, kind, ts) VALUES (?, ?, ?)",
+                        [(quota_key, kind, now)] * count,
+                    )
+                self._conn.commit()
+        return total
+
+    def update_indexer_server_quota(
+        self,
+        quota_key: str,
+        *,
+        api_current: int | None = None,
+        api_limit: int | None = None,
+        grab_current: int | None = None,
+        grab_limit: int | None = None,
+    ) -> None:
+        """Sync live quota numbers reported by Newznab response headers."""
+        if (
+            api_current is None
+            and api_limit is None
+            and grab_current is None
+            and grab_limit is None
+        ):
+            return
+        now = self._clock()
+        with self._quota_lock:
+            entry = self._server_quota_mem.setdefault(quota_key, {})
+            if api_current is not None and api_current >= 0:
+                entry["api_current"] = api_current
+            if api_limit is not None and api_limit >= 0:
+                entry["api_limit"] = api_limit
+            if grab_current is not None and grab_current >= 0:
+                entry["grab_current"] = grab_current
+            if grab_limit is not None and grab_limit >= 0:
+                entry["grab_limit"] = grab_limit
+            entry["updated_at"] = now
+
+    def set_indexer_cooldown(
+        self,
+        quota_key: str,
+        *,
+        scope: str,
+        duration_seconds: float,
+        reason: str = "",
+    ) -> None:
+        now = self._clock()
+        until_ts = now + max(1.0, float(duration_seconds))
+        with self._quota_lock:
+            existing = self._cooldowns_mem.get((quota_key, scope))
+            if existing is not None and existing[0] >= until_ts:
+                return
+            self._cooldowns_mem[(quota_key, scope)] = (until_ts, reason)
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO indexer_cooldowns (quota_key, scope, until_ts, reason)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(quota_key, scope) DO UPDATE SET
+                    until_ts = MAX(indexer_cooldowns.until_ts, excluded.until_ts),
+                    reason = excluded.reason
+                """,
+                (quota_key, scope, until_ts, reason),
+            )
+            self._conn.commit()
+
+    def clear_indexer_cooldown(self, quota_key: str, *, scope: str | None = None) -> None:
+        with self._quota_lock:
+            if scope is None:
+                for sc in ("api", "grab", "auth"):
+                    self._cooldowns_mem.pop((quota_key, sc), None)
+            else:
+                self._cooldowns_mem.pop((quota_key, scope), None)
+        with self._lock:
+            if scope is None:
+                self._conn.execute("DELETE FROM indexer_cooldowns WHERE quota_key = ?", (quota_key,))
+            else:
+                self._conn.execute(
+                    "DELETE FROM indexer_cooldowns WHERE quota_key = ? AND scope = ?",
+                    (quota_key, scope),
+                )
+            self._conn.commit()
+
+    def get_indexer_quota_snapshot(self, quota_key: str) -> dict[str, Any]:
+        now = self._clock()
+        with self._quota_lock:
+            api_used = len(self._prune_usage_locked((quota_key, "api"), now))
+            grab_used = len(self._prune_usage_locked((quota_key, "grab"), now))
+            cooldowns: dict[str, dict[str, Any]] = {}
+            for scope in ("api", "grab", "auth"):
+                cd = self._cooldowns_mem.get((quota_key, scope))
+                if cd is not None and cd[0] > now:
+                    cooldowns[scope] = {
+                        "remaining_seconds": round(cd[0] - now, 1),
+                        "reason": cd[1],
+                    }
+            srv = dict(self._server_quota_mem.get(quota_key) or {})
+            return {
+                "api_used_24h": api_used,
+                "grab_used_24h": grab_used,
+                "cooldowns": cooldowns,
+                "server_quota": srv,
+            }

@@ -1,4 +1,4 @@
-"""Self-contained /configure web UI (zero external dependencies)."""
+"""Self-contained Torrentio-style /configure web UI (zero external dependencies)."""
 
 from __future__ import annotations
 
@@ -61,14 +61,19 @@ def render_configure_html(
     server_include_servers_default: bool = False,
     server_indexers_names: tuple[str, ...] = (),
 ) -> str:
-    """Render a responsive, dark-theme HTML configuration page."""
+    """Render a responsive, dark-theme Torrentio-style HTML configuration page."""
     prefs = initial_prefs or UserPreferences()
     presets_payload = [
         {
             "key": p.key,
             "name": p.name,
+            "label": p.label,
             "url": p.base_url,
             "limit": p.limit,
+            "priority": p.priority,
+            "dailyApiLimit": p.daily_api_limit,
+            "dailyGrabLimit": p.daily_grab_limit,
+            "healthMode": p.health_mode,
         }
         for p in INDEXER_PRESETS.values()
     ]
@@ -91,12 +96,18 @@ def render_configure_html(
         "healthCheck": prefs.health_check,
         "mediaProbe": prefs.media_probe,
         "includeServers": prefs.include_servers,
+        "fallbackQuality": prefs.fallback_quality,
+        "fallbackMin": prefs.fallback_min_results,
         "indexers": [
             {
                 "name": idx.name,
                 "url": idx.base_url,
                 "apikey": idx.apikey,
                 "limit": idx.limit,
+                "priority": idx.priority,
+                "dailyApiLimit": idx.daily_api_limit,
+                "dailyGrabLimit": idx.daily_grab_limit,
+                "healthMode": idx.health_mode,
             }
             for idx in prefs.indexers
         ],
@@ -132,14 +143,14 @@ def render_configure_html(
 
     credentials_section = "" if private_mode else """
       <div class="banner">
-        <strong>Privacy Notice (BYOK Mode)</strong> — Your indexer API keys and NNTP servers are encoded in the generated manifest URL so this server stays stateless. To keep credentials strictly on your server instead, run NZBio in Private Mode (<code>--secret-file</code>).
+        <strong>Privacy Notice (BYOK Mode)</strong> — Just like Torrentio with Debrid keys, your indexer API keys and NNTP servers are encoded in the generated manifest URL so this server stays stateless. To keep credentials strictly on your server instead, run NZBio in Private Mode (<code>--secret-file</code>).
       </div>
 
       <section class="card">
         <div class="section-head">
           <div>
             <h2>1. Newznab Indexers</h2>
-            <p class="hint">Add one or more Newznab indexers (NZBGeek, DrunkenSlug, NZBfinder, Prowlarr, NZBHydra2, etc.).</p>
+            <p class="hint">Add one or more Newznab indexers. Same tier runs in parallel; higher tiers act as automatic fallback when earlier tiers lack enough healthy results. Leave daily limits empty for unlimited accounts.</p>
           </div>
           <button type="button" class="btn-secondary" id="add-indexer-btn">+ Add Indexer</button>
         </div>
@@ -255,6 +266,11 @@ def render_configure_html(
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
       gap: 14px;
+    }}
+    .grid-3 {{
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+      gap: 8px;
     }}
     .field {{
       display: flex;
@@ -430,7 +446,7 @@ def render_configure_html(
   <div class="wrap">
     <header>
       <h1>{escaped_title}</h1>
-      <p>Fast native Usenet (Newznab + NNTP) addon for Stremio v5 &amp; Nuvio</p>
+      <p>Fast native Usenet (Newznab + NNTP) addon for Stremio v5 &amp; Nuvio — Torrentio-style URL configuration</p>
     </header>
 
     {server_badge_html}
@@ -465,6 +481,18 @@ def render_configure_html(
               <option value="compact">Compact (Raw Release Filename)</option>
             </select>
           </div>
+          <div class="field">
+            <label for="fallbackQuality">Fallback Quality Target</label>
+            <select id="fallbackQuality">
+              <option value="4k">4K / 2160p (Fallback if Tier 0 lacks 4K)</option>
+              <option value="remux">REMUX / 4K Top (Fallback if Tier 0 lacks REMUX)</option>
+              <option value="hd">Any HD · 1080p/4K (Maximum quota saving)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fallbackMin">Min Functional Streams to Skip Fallback</label>
+            <input type="number" id="fallbackMin" min="1" max="10" value="2">
+          </div>
         </div>
 
         <div class="divider"></div>
@@ -487,7 +515,7 @@ def render_configure_html(
           <div class="field">
             <label>Language Behavior &amp; Filters</label>
             <div class="toggles" style="margin-top:4px;">
-              <label class="toggle"><input type="checkbox" id="lang-first"> Prioritize selected languages above resolution</label>
+              <label class="toggle"><input type="checkbox" id="lang-first"> Prioritize selected languages above resolution (Torrentio-style)</label>
               <label class="toggle"><input type="checkbox" id="ex-latino"> Exclude Latino dubs (without Castellano)</label>
               <label class="toggle"><input type="checkbox" id="ex-foreign"> Demote non-priority foreign dubs (keeps VO)</label>
             </div>
@@ -573,7 +601,7 @@ def render_configure_html(
       const row = document.createElement("div");
       row.className = "row-card";
       const presetOptions = STATE.presets
-        .map((p) => `<option value="${{p.key}}">${{p.name}}</option>`)
+        .map((p) => `<option value="${{p.key}}">${{p.label || p.name}}</option>`)
         .join("");
       row.innerHTML = `
         <div class="idx-grid">
@@ -583,9 +611,25 @@ def render_configure_html(
           <button type="button" class="btn-secondary idx-test">Test</button>
           <button type="button" class="btn-danger idx-del" title="Remove">&times;</button>
         </div>
-        <div class="grid-2">
-          <input type="text" class="idx-name" placeholder="Display Name (optional, e.g. NZBGeek)">
-          <input type="number" class="idx-limit" min="10" max="500" placeholder="Search limit (default 100 / 500)">
+        <div class="grid-3">
+          <input type="text" class="idx-name" placeholder="Display Name (optional)">
+          <select class="idx-priority" title="Same tier runs in parallel; higher tiers are automatic fallback">
+            <option value="0">Tier 0 · Primary (Parallel)</option>
+            <option value="1">Tier 1 · Fallback</option>
+            <option value="2">Tier 2 · Backup</option>
+            <option value="3">Tier 3 · Last Resort</option>
+          </select>
+          <select class="idx-health-mode" title="Controls speculative NZB downloads during NNTP health checks">
+            <option value="auto">Health: Auto (by grab limit)</option>
+            <option value="full">Health: Full NNTP check</option>
+            <option value="budget">Health: Budget (cap grabs)</option>
+            <option value="lazy">Health: Lazy (0 grabs until Play)</option>
+          </select>
+        </div>
+        <div class="grid-3">
+          <input type="number" class="idx-limit" min="10" max="500" placeholder="Max results/query (100 / 500)">
+          <input type="number" class="idx-api-limit" min="0" max="1000000" placeholder="Daily API limit (empty = unlimited)">
+          <input type="number" class="idx-grab-limit" min="0" max="1000000" placeholder="Daily Grab limit (empty = unlimited)">
         </div>
         <div class="row-test-status idx-status"></div>
       `;
@@ -594,8 +638,17 @@ def render_configure_html(
       const keyEl = row.querySelector(".idx-key");
       const nameEl = row.querySelector(".idx-name");
       const limEl = row.querySelector(".idx-limit");
+      const prioEl = row.querySelector(".idx-priority");
+      const apiLimEl = row.querySelector(".idx-api-limit");
+      const grabLimEl = row.querySelector(".idx-grab-limit");
+      const hmEl = row.querySelector(".idx-health-mode");
 
       const matched = STATE.presets.find((p) =>
+        data.url && p.url &&
+        data.url.toLowerCase().startsWith(p.url.toLowerCase()) &&
+        (data.dailyApiLimit ?? 0) === (p.dailyApiLimit ?? 0) &&
+        (data.dailyGrabLimit ?? 0) === (p.dailyGrabLimit ?? 0)
+      ) || STATE.presets.find((p) =>
         data.url && p.url && data.url.toLowerCase().startsWith(p.url.toLowerCase())
       );
       sel.value = matched ? matched.key : (data.url ? "custom" : "nzbgeek");
@@ -604,6 +657,12 @@ def render_configure_html(
       keyEl.value = data.apikey || "";
       nameEl.value = data.name || (data.url ? "" : initPreset.name);
       limEl.value = data.limit || initPreset.limit || "";
+      prioEl.value = String(data.priority ?? initPreset.priority ?? 0);
+      const initApiLim = data.dailyApiLimit !== undefined ? data.dailyApiLimit : (initPreset.dailyApiLimit || 0);
+      const initGrabLim = data.dailyGrabLimit !== undefined ? data.dailyGrabLimit : (initPreset.dailyGrabLimit || 0);
+      apiLimEl.value = initApiLim > 0 ? String(initApiLim) : "";
+      grabLimEl.value = initGrabLim > 0 ? String(initGrabLim) : "";
+      hmEl.value = data.healthMode || initPreset.healthMode || "auto";
 
       sel.addEventListener("change", () => {{
         const p = STATE.presets.find((x) => x.key === sel.value);
@@ -611,6 +670,10 @@ def render_configure_html(
           if (p.url) urlEl.value = p.url;
           nameEl.value = p.key === "custom" ? "" : p.name;
           limEl.value = p.limit;
+          prioEl.value = String(p.priority || 0);
+          apiLimEl.value = p.dailyApiLimit > 0 ? String(p.dailyApiLimit) : "";
+          grabLimEl.value = p.dailyGrabLimit > 0 ? String(p.dailyGrabLimit) : "";
+          hmEl.value = p.healthMode || "auto";
         }}
         updatePreview();
       }});
@@ -644,7 +707,10 @@ def render_configure_html(
         row.remove();
         updatePreview();
       }});
-      row.querySelectorAll("input, select").forEach((el) => el.addEventListener("input", updatePreview));
+      row.querySelectorAll("input, select").forEach((el) => {{
+        el.addEventListener("input", updatePreview);
+        el.addEventListener("change", updatePreview);
+      }});
       list.appendChild(row);
     }}
 
@@ -707,6 +773,10 @@ def render_configure_html(
           const k = row.querySelector(".idx-key").value.trim();
           const n = row.querySelector(".idx-name").value.trim();
           const l = parseInt(row.querySelector(".idx-limit").value.trim(), 10);
+          const p = parseInt(row.querySelector(".idx-priority").value, 10);
+          const al = parseInt(row.querySelector(".idx-api-limit").value.trim(), 10);
+          const gl = parseInt(row.querySelector(".idx-grab-limit").value.trim(), 10);
+          const hm = row.querySelector(".idx-health-mode").value;
           if (!u && !k) continue;
           if (!u || !k) {{
             errors.push("Every indexer row needs both URL and API key.");
@@ -715,6 +785,10 @@ def render_configure_html(
           const entry = {{ u, k }};
           if (n) entry.n = n;
           if (!Number.isNaN(l) && l >= 10 && l <= 500) entry.l = l;
+          if (!Number.isNaN(p) && p > 0) entry.p = p;
+          if (!Number.isNaN(al) && al > 0) entry.al = al;
+          if (!Number.isNaN(gl) && gl > 0) entry.gl = gl;
+          if (hm && hm !== "auto") entry.hm = hm;
           idxPayload.push(entry);
         }}
         if (idxPayload.length === 0) {{
@@ -771,6 +845,14 @@ def render_configure_html(
       const flagsVal = document.getElementById("flags").value;
       if (flagsVal !== "emoji") parts.push("flags=" + flagsVal);
 
+      const fqVal = document.getElementById("fallbackQuality").value;
+      if (fqVal && fqVal !== "4k") parts.push("fallbackQuality=" + fqVal);
+
+      const fminVal = parseInt(document.getElementById("fallbackMin").value, 10);
+      if (!Number.isNaN(fminVal) && fminVal !== 2 && fminVal >= 1 && fminVal <= 10) {{
+        parts.push("fallbackMin=" + fminVal);
+      }}
+
       const healthEl = document.getElementById("health");
       const probeEl = document.getElementById("probe");
       const incEl = document.getElementById("includeServers");
@@ -826,6 +908,8 @@ def render_configure_html(
       document.getElementById("maxSize").value = s.maxSizeGb > 0 ? s.maxSizeGb : "";
       document.getElementById("format").value = s.displayFormat || "clean";
       document.getElementById("flags").value = s.flagStyle || "emoji";
+      document.getElementById("fallbackQuality").value = s.fallbackQuality || "4k";
+      document.getElementById("fallbackMin").value = s.fallbackMin || 2;
 
       selectedLangs = Array.isArray(s.priorityLanguages) ? [...s.priorityLanguages] : [];
       syncLangBadges();
@@ -934,6 +1018,8 @@ def render_configure_html(
         healthCheck: null,
         mediaProbe: true,
         includeServers: null,
+        fallbackQuality: "4k",
+        fallbackMin: 2,
       }});
     }});
 

@@ -1,4 +1,4 @@
-"""User preferences, Newznab indexer presets, URL codec, and SSRF host validation."""
+"""Torrentio-style user preferences, Newznab indexer presets, URL codec, and SSRF host validation."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ _SLUG_RE = re.compile(r"[^a-z0-9]+")
 SORT_MODES: tuple[str, ...] = ("balanced", "quality_size", "size_desc", "size_asc")
 DISPLAY_FORMATS: tuple[str, ...] = ("clean", "compact")
 FLAG_STYLES: tuple[str, ...] = ("emoji", "iso")
+VALID_HEALTH_MODES: tuple[str, ...] = ("auto", "full", "budget", "lazy")
+VALID_FALLBACK_QUALITIES: tuple[str, ...] = ("4k", "remux", "hd")
 
 VALID_EXCLUDE_QUALITIES: frozenset[str] = frozenset(
     {"4k", "1080p", "720p", "480p", "sd", "remux", "dv", "hdr", "3d", "cam"}
@@ -66,6 +68,15 @@ class IndexerPreset:
     rate_limit_per_second: float = 5.0
     rate_limit_burst: int = 12
     password_reject_min: int = 1
+    priority: int = 0
+    daily_api_limit: int = 0
+    daily_grab_limit: int = 0
+    health_mode: str = "auto"
+    display_label: str = ""
+
+    @property
+    def label(self) -> str:
+        return self.display_label or self.name
 
 
 INDEXER_PRESETS: dict[str, IndexerPreset] = {
@@ -74,14 +85,81 @@ INDEXER_PRESETS: dict[str, IndexerPreset] = {
         name="NZBGeek",
         base_url="https://api.nzbgeek.info",
         limit=500,
-        rate_limit_per_second=14.0,
-        rate_limit_burst=36,
+        rate_limit_per_second=2.5,
+        rate_limit_burst=6,
         password_reject_min=2,
     ),
     "drunkenslug": IndexerPreset(
         key="drunkenslug",
         name="DrunkenSlug",
-        base_url="https://api.drunkenslug.com",
+        display_label="DrunkenSlug (Paid / Unlimited)",
+        base_url="https://drunkenslug.com",
+        limit=100,
+        rate_limit_per_second=4.0,
+        rate_limit_burst=10,
+        password_reject_min=1,
+    ),
+    "drunkenslug_free": IndexerPreset(
+        key="drunkenslug_free",
+        name="DrunkenSlug",
+        display_label="DrunkenSlug (Free · 25 API / 5 Grabs)",
+        base_url="https://drunkenslug.com",
+        limit=100,
+        rate_limit_per_second=2.0,
+        rate_limit_burst=5,
+        password_reject_min=1,
+        priority=1,
+        daily_api_limit=25,
+        daily_grab_limit=5,
+        health_mode="lazy",
+    ),
+    "ninjacentral_trial": IndexerPreset(
+        key="ninjacentral_trial",
+        name="NinjaCentral",
+        display_label="NinjaCentral (Trial · 100 API / 20 Grabs)",
+        base_url="https://ninjacentral.co.za",
+        limit=100,
+        rate_limit_per_second=3.0,
+        rate_limit_burst=8,
+        password_reject_min=1,
+        priority=0,
+        daily_api_limit=100,
+        daily_grab_limit=20,
+        health_mode="lazy",
+    ),
+    "ninjacentral_dan0": IndexerPreset(
+        key="ninjacentral_dan0",
+        name="NinjaCentral",
+        display_label="NinjaCentral (DAN 0 · 2000 API / 450 Grabs)",
+        base_url="https://ninjacentral.co.za",
+        limit=100,
+        rate_limit_per_second=5.0,
+        rate_limit_burst=12,
+        password_reject_min=1,
+        priority=0,
+        daily_api_limit=2000,
+        daily_grab_limit=450,
+        health_mode="budget",
+    ),
+    "ninjacentral_puremby": IndexerPreset(
+        key="ninjacentral_puremby",
+        name="NinjaCentral",
+        display_label="NinjaCentral (PUREmby · 3000 API / 1000 Grabs)",
+        base_url="https://ninjacentral.co.za",
+        limit=100,
+        rate_limit_per_second=6.0,
+        rate_limit_burst=15,
+        password_reject_min=1,
+        priority=0,
+        daily_api_limit=3000,
+        daily_grab_limit=1000,
+        health_mode="full",
+    ),
+    "ninjacentral": IndexerPreset(
+        key="ninjacentral",
+        name="NinjaCentral",
+        display_label="NinjaCentral (Custom / Unlimited)",
+        base_url="https://ninjacentral.co.za",
         limit=100,
         rate_limit_per_second=4.0,
         rate_limit_burst=10,
@@ -123,15 +201,6 @@ INDEXER_PRESETS: dict[str, IndexerPreset] = {
         rate_limit_burst=10,
         password_reject_min=1,
     ),
-    "ninjacentral": IndexerPreset(
-        key="ninjacentral",
-        name="NinjaCentral",
-        base_url="https://ninjacentral.co.za",
-        limit=100,
-        rate_limit_per_second=4.0,
-        rate_limit_burst=10,
-        password_reject_min=1,
-    ),
     "prowlarr": IndexerPreset(
         key="prowlarr",
         name="Prowlarr",
@@ -153,6 +222,7 @@ INDEXER_PRESETS: dict[str, IndexerPreset] = {
     "custom": IndexerPreset(
         key="custom",
         name="Newznab",
+        display_label="Custom Newznab",
         base_url="",
         limit=100,
         rate_limit_per_second=5.0,
@@ -280,6 +350,11 @@ class IndexerConfig:
     rate_limit_per_second: float = 5.0
     rate_limit_burst: int = 12
     password_reject_min: int = 1
+    priority: int = 0
+    daily_api_limit: int = 0
+    daily_grab_limit: int = 0
+    health_mode: str = "auto"
+    allow_prewarm: bool | None = None
 
     @property
     def api_endpoint(self) -> str:
@@ -294,6 +369,51 @@ class IndexerConfig:
         """Stable non-secret identifier for caching raw search results per indexer endpoint."""
         return hashlib.sha256(self.api_endpoint.lower().encode("utf-8")).hexdigest()[:10]
 
+    def quota_key(self) -> str:
+        """Account-scoped non-secret key for rolling 24h usage and cooldowns."""
+        raw = f"{self.api_endpoint.lower()}|{self.apikey}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    @property
+    def is_limited(self) -> bool:
+        return self.daily_api_limit > 0 or self.daily_grab_limit > 0
+
+    @property
+    def effective_health_mode(self) -> str:
+        if self.health_mode in ("full", "budget", "lazy"):
+            return self.health_mode
+        if self.daily_grab_limit <= 0 or self.daily_grab_limit >= 500:
+            return "full"
+        if self.daily_grab_limit <= 25:
+            return "lazy"
+        return "budget"
+
+    @property
+    def health_grab_budget(self) -> int:
+        """Max fresh NZB downloads allowed per stream query during health checks (0 = unlimited for full, 0 = none for lazy)."""
+        mode = self.effective_health_mode
+        if mode != "budget":
+            return 0
+        if self.daily_grab_limit > 0:
+            return max(1, min(6, self.daily_grab_limit // 40))
+        return 3
+
+    @property
+    def effective_allow_prewarm(self) -> bool:
+        if self.allow_prewarm is not None:
+            return self.allow_prewarm
+        return self.priority == 0 and not self.is_limited
+
+    @property
+    def cost_rank(self) -> int:
+        """Lower is cheaper to download from (0 = unlimited/full, 1 = moderate/budget, 2 = scarce/lazy)."""
+        mode = self.effective_health_mode
+        if mode == "lazy":
+            return 2
+        if mode == "budget" or self.is_limited:
+            return 1
+        return 0
+
     def to_compact_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
             "u": self.base_url,
@@ -304,6 +424,16 @@ class IndexerConfig:
         preset = detect_indexer_preset(self.base_url, self.name)
         if self.limit != preset.limit:
             out["l"] = self.limit
+        if self.priority != 0:
+            out["p"] = self.priority
+        if self.daily_api_limit > 0:
+            out["al"] = self.daily_api_limit
+        if self.daily_grab_limit > 0:
+            out["gl"] = self.daily_grab_limit
+        if self.health_mode != "auto":
+            out["hm"] = self.health_mode
+        if self.allow_prewarm is not None:
+            out["pw"] = 1 if self.allow_prewarm else 0
         return out
 
     @classmethod
@@ -314,7 +444,19 @@ class IndexerConfig:
         allow_http: bool = False,
         legacy_default: bool = False,
     ) -> IndexerConfig:
-        raw_url = str(raw.get("url") or raw.get("base_url") or raw.get("u") or "").strip()
+        raw_preset_key = str(raw.get("preset") or "").strip().lower()
+        explicit_preset: IndexerPreset | None = None
+        if raw_preset_key:
+            explicit_preset = INDEXER_PRESETS.get(raw_preset_key)
+            if explicit_preset is None:
+                raise ConfigParseError(f"unknown indexer preset: {raw_preset_key}")
+
+        raw_url = str(
+            raw.get("url")
+            or raw.get("base_url")
+            or raw.get("u")
+            or (explicit_preset.base_url if explicit_preset is not None else "")
+        ).strip()
         raw_key = str(raw.get("apikey") or raw.get("api_key") or raw.get("k") or "").strip()
         raw_name = str(raw.get("name") or raw.get("n") or "").strip()
         if not raw_url:
@@ -322,7 +464,7 @@ class IndexerConfig:
         if not raw_key:
             raise ConfigParseError("indexer apikey is required")
         url = normalize_indexer_url(raw_url, allow_http=allow_http)
-        preset = detect_indexer_preset(url, raw_name)
+        preset = explicit_preset if explicit_preset is not None else detect_indexer_preset(url, raw_name)
         name = raw_name or preset.name
         if not name or name == "Newznab":
             parsed = urllib.parse.urlsplit(url)
@@ -332,6 +474,47 @@ class IndexerConfig:
         rate = max(0.5, min(30.0, float(raw.get("rate_limit_per_second", preset.rate_limit_per_second))))
         burst = max(1, min(100, int(raw.get("rate_limit_burst", preset.rate_limit_burst))))
         pw_min = max(1, min(2, int(raw.get("password_reject_min", preset.password_reject_min))))
+
+        default_priority = explicit_preset.priority if explicit_preset is not None else 0
+        default_api_lim = explicit_preset.daily_api_limit if explicit_preset is not None else 0
+        default_grab_lim = explicit_preset.daily_grab_limit if explicit_preset is not None else 0
+        default_hm = explicit_preset.health_mode if explicit_preset is not None else "auto"
+
+        raw_priority = raw.get("priority", raw.get("tier", raw.get("p", default_priority)))
+        try:
+            priority = max(0, min(9, int(default_priority if raw_priority is None else raw_priority)))
+        except (TypeError, ValueError) as exc:
+            raise ConfigParseError("indexer priority must be an integer between 0 and 9") from exc
+
+        raw_api_lim = raw.get("daily_api_limit", raw.get("api_limit", raw.get("al", default_api_lim)))
+        try:
+            daily_api_limit = max(
+                0, min(1_000_000, int(default_api_lim if raw_api_lim is None else raw_api_lim))
+            )
+        except (TypeError, ValueError) as exc:
+            raise ConfigParseError("daily_api_limit must be a non-negative integer") from exc
+
+        raw_grab_lim = raw.get("daily_grab_limit", raw.get("grab_limit", raw.get("gl", default_grab_lim)))
+        try:
+            daily_grab_limit = max(
+                0, min(1_000_000, int(default_grab_lim if raw_grab_lim is None else raw_grab_lim))
+            )
+        except (TypeError, ValueError) as exc:
+            raise ConfigParseError("daily_grab_limit must be a non-negative integer") from exc
+
+        raw_hm = str(raw.get("health_mode") or raw.get("hm") or default_hm).strip().lower()
+        if raw_hm not in VALID_HEALTH_MODES:
+            raise ConfigParseError(f"unsupported indexer health_mode: {raw_hm}")
+
+        raw_pw = raw.get("allow_prewarm", raw.get("prewarm", raw.get("pw")))
+        allow_prewarm: bool | None
+        if raw_pw is None or raw_pw == "":
+            allow_prewarm = None
+        elif isinstance(raw_pw, bool):
+            allow_prewarm = raw_pw
+        else:
+            allow_prewarm = _parse_bool_flag(str(raw_pw), "allow_prewarm")
+
         idx_id = str(raw.get("id") or "").strip() or make_indexer_id(
             url, name, legacy_default=legacy_default
         )
@@ -344,12 +527,27 @@ class IndexerConfig:
             rate_limit_per_second=rate,
             rate_limit_burst=burst,
             password_reject_min=pw_min,
+            priority=priority,
+            daily_api_limit=daily_api_limit,
+            daily_grab_limit=daily_grab_limit,
+            health_mode=raw_hm,
+            allow_prewarm=allow_prewarm,
         )
+
+
+def group_indexers_by_priority(
+    indexers: tuple[IndexerConfig, ...],
+) -> list[tuple[int, tuple[IndexerConfig, ...]]]:
+    """Group indexers into ordered priority tiers (ascending priority; same tier runs in parallel)."""
+    tiers: dict[int, list[IndexerConfig]] = {}
+    for idx in indexers:
+        tiers.setdefault(idx.priority, []).append(idx)
+    return [(prio, tuple(tiers[prio])) for prio in sorted(tiers)]
 
 
 @dataclass(frozen=True)
 class UserPreferences:
-    """Per-installation preferences configurable via pipe-delimited URL segments.
+    """Per-installation preferences configurable via Torrentio-style URL segments.
 
     All defaults are intentionally language-neutral (no Castellano promotion, no Latino exclusion).
     """
@@ -366,6 +564,8 @@ class UserPreferences:
     health_check: bool | None = None
     media_probe: bool = True
     include_servers: bool | None = None
+    fallback_quality: str = "4k"
+    fallback_min_results: int = 2
     indexers: tuple[IndexerConfig, ...] = ()
     nntp_servers: tuple[str, ...] = ()
 
@@ -411,6 +611,8 @@ class UserPreferences:
             "hc": self.health_check,
             "mp": self.media_probe,
             "is": self.include_servers,
+            "fq": self.fallback_quality,
+            "fm": self.fallback_min_results,
         }
         raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
         return hashlib.sha256(raw).hexdigest()[:10]
@@ -445,7 +647,7 @@ def encode_config_segment(
     *,
     include_credentials: bool = False,
 ) -> str:
-    """Encode preferences into a pipe-delimited URL segment."""
+    """Encode preferences into a Torrentio-style pipe-delimited URL segment."""
     parts: list[str] = []
     if include_credentials and prefs.indexers:
         idx_blob = json.dumps(
@@ -484,6 +686,10 @@ def encode_config_segment(
         parts.append("probe=0")
     if prefs.include_servers is not None:
         parts.append(f"includeServers={'1' if prefs.include_servers else '0'}")
+    if prefs.fallback_quality != "4k":
+        parts.append(f"fallbackQuality={prefs.fallback_quality}")
+    if prefs.fallback_min_results != 2:
+        parts.append(f"fallbackMin={prefs.fallback_min_results}")
     return "|".join(parts)
 
 
@@ -494,7 +700,7 @@ def parse_config_segment(
     allow_insecure_urls: bool = False,
     base_prefs: UserPreferences | None = None,
 ) -> UserPreferences:
-    """Parse a pipe-delimited config segment (or base64url JSON fallback)."""
+    """Parse a Torrentio-style pipe-delimited config segment (or base64url JSON fallback)."""
     base = base_prefs or UserPreferences()
     decoded_segment = urllib.parse.unquote(raw_segment).strip()
     if not decoded_segment:
@@ -607,6 +813,8 @@ def _prefs_from_kv(
     health_check = base.health_check
     media_probe = base.media_probe
     include_servers = base.include_servers
+    fallback_quality = base.fallback_quality
+    fallback_min_results = base.fallback_min_results
     indexers = base.indexers
     nntp_servers = base.nntp_servers
 
@@ -704,6 +912,23 @@ def _prefs_from_kv(
             media_probe = _parse_bool_flag(val, key)
         elif low_key in ("includeservers", "servers"):
             include_servers = _parse_bool_flag(val, key)
+        elif low_key in ("fallbackquality", "fallback_quality", "minquality"):
+            v = val.strip().lower()
+            if v in ("2160p", "uhd"):
+                v = "4k"
+            elif v in ("1080p", "any"):
+                v = "hd"
+            if v not in VALID_FALLBACK_QUALITIES:
+                raise ConfigParseError(f"unsupported fallbackQuality: {val}")
+            fallback_quality = v
+        elif low_key in ("fallbackmin", "fallback_min", "fallbackminresults", "fallback_min_results"):
+            try:
+                fmin = int(val)
+            except ValueError as exc:
+                raise ConfigParseError("fallbackMin must be an integer") from exc
+            if fmin < 1 or fmin > 10:
+                raise ConfigParseError("fallbackMin must be between 1 and 10")
+            fallback_min_results = fmin
         elif low_key == "idx":
             if not allow_credentials:
                 raise ConfigParseError("custom indexers are disabled in private mode")
@@ -756,6 +981,8 @@ def _prefs_from_kv(
         health_check=health_check,
         media_probe=media_probe,
         include_servers=include_servers,
+        fallback_quality=fallback_quality,
+        fallback_min_results=fallback_min_results,
         indexers=indexers,
         nntp_servers=nntp_servers,
     )

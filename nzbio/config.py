@@ -1,4 +1,4 @@
-"""Configuration loader and strict validation for NZBio."""
+"""Configuration loader and strict validation for nzbio."""
 
 from __future__ import annotations
 
@@ -67,14 +67,14 @@ class AddonConfig:
     max_nzb_bytes: int = DEFAULT_MAX_NZB_BYTES
     max_cache_blob_bytes: int = DEFAULT_MAX_CACHE_BLOB_BYTES
     request_timeout_seconds: float = 12.0
-    rate_limit_per_second: float = 14.0
-    rate_limit_burst: int = 36
+    rate_limit_per_second: float = 2.5
+    rate_limit_burst: int = 6
     health_check: bool = False
     health_max_candidates: int = 60
     health_target_alive: int = 12
     health_timeout_seconds: float = 6.0
     prewarm_next_episode: bool = True
-    # Multi-indexer & configurable URL mode settings
+    # Multi-indexer & Torrentio-style configurable mode settings
     indexers: tuple[IndexerConfig, ...] = field(default_factory=tuple)
     public_mode: bool = False
     allow_private_indexers: bool = False
@@ -174,7 +174,7 @@ def load_config(
             float(
                 raw.get(
                     "rate_limit_per_second",
-                    os.environ.get("RATE_LIMIT_PER_SECOND", 14.0),
+                    os.environ.get("RATE_LIMIT_PER_SECOND", 2.5),
                 )
             ),
         ),
@@ -183,7 +183,7 @@ def load_config(
         1,
         min(
             100,
-            int(raw.get("rate_limit_burst", os.environ.get("RATE_LIMIT_BURST", 36))),
+            int(raw.get("rate_limit_burst", os.environ.get("RATE_LIMIT_BURST", 6))),
         ),
     )
 

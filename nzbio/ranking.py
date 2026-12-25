@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -224,6 +225,8 @@ class ReleaseItem:
     indexer_id: str = ""
     indexer_name: str = ""
     password_reject_min: int = 2
+    indexer_priority: int = 0
+    indexer_cost: int = 0
 
     @property
     def storage_nzb_id(self) -> str:
@@ -449,6 +452,7 @@ def _language_cleanliness_rank(
     return 2 + prio_score
 
 
+@functools.lru_cache(maxsize=4096)
 def normalize_release_title_for_dedup(title: str) -> str:
     cleaned = _INDEXER_SUFFIX_RE.sub("", title.strip())
     return re.sub(r"[^a-z0-9]+", "", cleaned.lower())
@@ -745,6 +749,87 @@ def _is_rejected_release(
     return False
 
 
+def release_sort_key(
+    item: ReleaseItem,
+    media_type: str,
+    *,
+    media_title: str = "",
+    prefs: UserPreferences | None = None,
+) -> tuple[Any, ...]:
+    """Deterministic quality/language/cost ranking key for sorting and cross-indexer merging."""
+    active_prefs = prefs or UserPreferences()
+    tier = detect_quality_tier(item.title)
+    _, source_weight = detect_source(item.title)
+    hdr_label = detect_hdr(item.title)
+    hdr_weight = 2 if hdr_label == "DV" else (1 if hdr_label else 0)
+    size_band_rank, size_closeness = _size_reasonableness_score(
+        media_type, tier, item.size_bytes
+    )
+    not_downvoted = 0 if item.thumbs_down > item.thumbs_up else 1
+    lang_clean = _language_cleanliness_rank(item.title, media_title, prefs=active_prefs)
+    lang_prio = (
+        language_preference_score(item.title, active_prefs.priority_languages)
+        if (active_prefs.lang_first and active_prefs.priority_languages)
+        else 0
+    )
+    thumbs_delta = item.thumbs_up - item.thumbs_down
+    thumbs_pref = 1 if thumbs_delta > 0 else (-1 if thumbs_delta < 0 else 0)
+
+    if active_prefs.sort == "size_desc":
+        return (
+            lang_prio,
+            not_downvoted,
+            lang_clean,
+            item.size_bytes,
+            tier,
+            source_weight,
+            hdr_weight,
+            -item.indexer_priority,
+            -item.indexer_cost,
+        )
+    if active_prefs.sort == "size_asc":
+        non_zero = 1 if item.size_bytes > 0 else 0
+        return (
+            lang_prio,
+            not_downvoted,
+            lang_clean,
+            non_zero,
+            -item.size_bytes,
+            tier,
+            source_weight,
+            -item.indexer_priority,
+            -item.indexer_cost,
+        )
+    if active_prefs.sort == "quality_size":
+        return (
+            lang_prio,
+            tier,
+            not_downvoted,
+            lang_clean,
+            source_weight,
+            hdr_weight,
+            thumbs_pref,
+            item.size_bytes,
+            -item.indexer_priority,
+            -item.indexer_cost,
+        )
+    return (
+        lang_prio,
+        tier,
+        not_downvoted,
+        lang_clean,
+        size_band_rank,
+        source_weight,
+        hdr_weight,
+        thumbs_pref,
+        round(size_closeness, 4),
+        -item.indexer_priority,
+        -item.indexer_cost,
+        min(item.grabs, 10000),
+        item.size_bytes,
+    )
+
+
 def rank_releases(
     items: list[ReleaseItem],
     media_type: str,
@@ -816,10 +901,30 @@ def rank_releases(
         thumbs_pref = 1 if thumbs_delta > 0 else (-1 if thumbs_delta < 0 else 0)
 
         if active_prefs.sort == "size_desc":
-            return (lang_prio, not_downvoted, lang_clean, item.size_bytes, tier, source_weight, hdr_weight)
+            return (
+                lang_prio,
+                not_downvoted,
+                lang_clean,
+                item.size_bytes,
+                tier,
+                source_weight,
+                hdr_weight,
+                -item.indexer_priority,
+                -item.indexer_cost,
+            )
         if active_prefs.sort == "size_asc":
             non_zero = 1 if item.size_bytes > 0 else 0
-            return (lang_prio, not_downvoted, lang_clean, non_zero, -item.size_bytes, tier, source_weight)
+            return (
+                lang_prio,
+                not_downvoted,
+                lang_clean,
+                non_zero,
+                -item.size_bytes,
+                tier,
+                source_weight,
+                -item.indexer_priority,
+                -item.indexer_cost,
+            )
         if active_prefs.sort == "quality_size":
             return (
                 lang_prio,
@@ -830,6 +935,8 @@ def rank_releases(
                 hdr_weight,
                 thumbs_pref,
                 item.size_bytes,
+                -item.indexer_priority,
+                -item.indexer_cost,
             )
         # Default: "balanced"
         return (
@@ -842,6 +949,8 @@ def rank_releases(
             hdr_weight,
             thumbs_pref,
             round(size_closeness, 4),
+            -item.indexer_priority,
+            -item.indexer_cost,
             min(item.grabs, 10000),
             item.size_bytes,
         )
@@ -924,7 +1033,7 @@ def build_stream_object(
     indexer_label = (item.indexer_name or default_indexer_name or "NZB").strip()
 
     if active_prefs.display_format == "compact":
-        description = f"{item.title}\n💾 {size_label}  ·  {tracks_line}"
+        description = f"{item.title}\n💾 {size_label}  ·  {tracks_line}  ·  🔎 {indexer_label}"
     else:
         clean_title = media_title.strip()
         if clean_title:
@@ -938,7 +1047,7 @@ def build_stream_object(
         if specs:
             title_desc = f"{title_desc} ({'|'.join(specs)})"
 
-        description = f"{title_desc}\n💾 {size_label}\n{tracks_line}"
+        description = f"{title_desc}\n💾 {size_label}  ·  🔎 {indexer_label}\n{tracks_line}"
 
     stream_name = f"{indexer_label}{_NAME_SPACER} {quality_label}"
 

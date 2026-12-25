@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
-from .cache import RateLimiter
+from .cache import CacheStore, RateLimiter
 from .preferences import (
     ConfigParseError,
     IndexerConfig,
@@ -35,6 +35,104 @@ _TVDB_DIGITS_RE = re.compile(r"^\d{1,12}$")
 
 class UpstreamError(Exception):
     """Raised when an upstream HTTP call fails or returns invalid data."""
+
+
+class IndexerQuotaError(UpstreamError):
+    """Raised when a Newznab indexer signals rate/daily quota exhaustion or account lockout."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "",
+        scope: str = "api",
+        cooldown_seconds: float = 900.0,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.scope = scope
+        self.cooldown_seconds = cooldown_seconds
+
+
+def _classify_newznab_error(
+    code: str,
+    description: str,
+    *,
+    default_scope: str = "api",
+) -> IndexerQuotaError | None:
+    """Return a typed IndexerQuotaError for Newznab quota/auth error codes, else None."""
+    c = str(code or "").strip()
+    desc_low = str(description or "").strip().lower()
+    if c in ("100", "101", "102"):
+        return IndexerQuotaError(
+            f"newznab auth/account error {c}: {description or 'access denied'}",
+            code=c,
+            scope="auth",
+            cooldown_seconds=6 * 3600.0,
+        )
+    if c == "501" or "download limit" in desc_low or "grab limit" in desc_low:
+        return IndexerQuotaError(
+            f"newznab grab limit reached ({c or '501'})",
+            code=c or "501",
+            scope="grab",
+            cooldown_seconds=3600.0,
+        )
+    if c == "500" or "request limit" in desc_low or "api limit" in desc_low or "daily limit" in desc_low:
+        scope = "grab" if default_scope == "grab" and "api" not in desc_low and "request" not in desc_low else "api"
+        return IndexerQuotaError(
+            f"newznab {scope} limit reached ({c or '500'})",
+            code=c or "500",
+            scope=scope,
+            cooldown_seconds=3600.0,
+        )
+    if c == "429" or "too many requests" in desc_low or "rate limit" in desc_low:
+        return IndexerQuotaError(
+            f"newznab rate limited ({c or '429'})",
+            code=c or "429",
+            scope=default_scope,
+            cooldown_seconds=900.0,
+        )
+    return None
+
+
+def _parse_int_header(headers: dict[str, str], *names: str) -> int | None:
+    for name in names:
+        raw = headers.get(name.lower())
+        if raw is None:
+            continue
+        try:
+            val = int(raw.strip())
+            if val >= 0:
+                return val
+        except ValueError:
+            continue
+    return None
+
+
+def extract_quota_headers(headers: dict[str, str]) -> dict[str, int]:
+    """Extract standard Newznab/NNTmux quota headers (X-API-Limit/Current, X-Grab-Limit/Current)."""
+    lowered = {k.lower(): v for k, v in headers.items()}
+    out: dict[str, int] = {}
+    api_lim = _parse_int_header(lowered, "x-api-limit", "x-dnzb-apilimit", "x-ratelimit-limit")
+    api_cur = _parse_int_header(lowered, "x-api-current", "x-dnzb-apicurrent")
+    api_rem = _parse_int_header(lowered, "x-api-remaining", "x-ratelimit-remaining")
+    if api_cur is None and api_lim is not None and api_rem is not None:
+        api_cur = max(0, api_lim - api_rem)
+    if api_lim is not None:
+        out["api_limit"] = api_lim
+    if api_cur is not None:
+        out["api_current"] = api_cur
+
+    grab_lim = _parse_int_header(lowered, "x-grab-limit", "x-dnzb-grablimit", "x-download-limit")
+    grab_cur = _parse_int_header(lowered, "x-grab-current", "x-dnzb-grabcurrent", "x-download-current")
+    grab_rem = _parse_int_header(lowered, "x-grab-remaining", "x-download-remaining")
+    if grab_cur is None and grab_lim is not None and grab_rem is not None:
+        grab_cur = max(0, grab_lim - grab_rem)
+    if grab_lim is not None:
+        out["grab_limit"] = grab_lim
+    if grab_cur is not None:
+        out["grab_current"] = grab_cur
+    return out
 
 
 class RedirectBlockedError(UpstreamError):
@@ -91,10 +189,22 @@ def validate_nzb_payload(payload: bytes) -> bytes:
     head = stripped[:4096].lower()
     if not (head.startswith(b"<?xml") or head.startswith(b"<nzb")):
         raise InvalidNzbError("payload does not start with XML or <nzb signature")
+    if b"<error" in head and (b"<nzb" not in head or head.index(b"<error") < head.index(b"<nzb")):
+        try:
+            root = ET.fromstring(stripped[:8192])
+            if _local_tag(root.tag) == "error":
+                quota_err = _classify_newznab_error(
+                    root.attrib.get("code", ""),
+                    root.attrib.get("description", ""),
+                    default_scope="grab",
+                )
+                if quota_err is not None:
+                    raise quota_err
+        except ET.ParseError:
+            pass
+        raise InvalidNzbError("XML payload is an indexer error")
     if b"<nzb" not in head:
         raise InvalidNzbError("XML payload missing <nzb root element")
-    if b"<error" in head and head.index(b"<error") < head.index(b"<nzb"):
-        raise InvalidNzbError("XML payload is an indexer error")
     return payload
 
 
@@ -299,15 +409,55 @@ def parse_newznab_items(
     indexer_id: str = "",
     indexer_name: str = "",
     password_reject_min: int = 2,
+    indexer_priority: int = 0,
+    indexer_cost: int = 0,
 ) -> list[ReleaseItem]:
     if "error" in data and "channel" not in data:
-        raise UpstreamError("newznab indexer returned API error")
+        raw_err = data.get("error")
+        code = ""
+        desc = ""
+        if isinstance(raw_err, dict):
+            inner = raw_err.get("@attributes") if isinstance(raw_err.get("@attributes"), dict) else raw_err
+            code = str(inner.get("code") or "")
+            desc = str(inner.get("description") or "")
+        elif isinstance(raw_err, str):
+            desc = raw_err
+        quota_err = _classify_newznab_error(code, desc, default_scope="api")
+        if quota_err is not None:
+            raise quota_err
+        raise UpstreamError(f"newznab indexer returned API error {code}".strip())
+    if "@attributes" in data and "channel" not in data and "item" not in data:
+        attrs_root = data.get("@attributes")
+        if isinstance(attrs_root, dict) and attrs_root.get("code"):
+            quota_err = _classify_newznab_error(
+                str(attrs_root.get("code") or ""),
+                str(attrs_root.get("description") or ""),
+                default_scope="api",
+            )
+            if quota_err is not None:
+                raise quota_err
+            raise UpstreamError(f"newznab indexer returned API error {attrs_root.get('code')}")
     channel = data.get("channel")
-    if not isinstance(channel, dict):
+    if isinstance(channel, dict):
+        acct = channel.get("account")
+        if isinstance(acct, dict):
+            acct_attrs = acct.get("@attributes") if isinstance(acct.get("@attributes"), dict) else acct
+            acct_status = str(acct_attrs.get("status") or "").strip()
+            low_status = acct_status.lower()
+            if acct_status and any(
+                tok in low_status
+                for tok in ("flagged", "suspended", "expired", "disabled", "banned", "inactive", "invalid")
+            ):
+                raise IndexerQuotaError(
+                    f"newznab account error: {acct_status}",
+                    code="101",
+                    scope="auth",
+                    cooldown_seconds=6 * 3600.0,
+                )
+        raw_items = channel.get("item")
+    else:
         # Some indexers/aggregators place items at top-level 'item'
         raw_items = data.get("item")
-    else:
-        raw_items = channel.get("item")
     if raw_items is None:
         return []
     if isinstance(raw_items, dict):
@@ -347,6 +497,8 @@ def parse_newznab_items(
                 indexer_id=indexer_id,
                 indexer_name=indexer_name,
                 password_reject_min=password_reject_min,
+                indexer_priority=indexer_priority,
+                indexer_cost=indexer_cost,
             )
         )
     return results
@@ -364,6 +516,8 @@ def parse_newznab_xml(
     indexer_id: str = "",
     indexer_name: str = "",
     password_reject_min: int = 2,
+    indexer_priority: int = 0,
+    indexer_cost: int = 0,
 ) -> list[ReleaseItem]:
     """Parse standard Newznab RSS/XML responses (fallback for indexers without JSON support)."""
     try:
@@ -373,7 +527,26 @@ def parse_newznab_xml(
 
     if _local_tag(root.tag) == "error":
         code = root.attrib.get("code", "")
+        desc = root.attrib.get("description", "")
+        quota_err = _classify_newznab_error(code, desc, default_scope="api")
+        if quota_err is not None:
+            raise quota_err
         raise UpstreamError(f"newznab XML error {code}".strip())
+
+    for elem in root.iter():
+        if _local_tag(elem.tag) == "account":
+            acct_status = str(elem.attrib.get("status") or "").strip()
+            low_status = acct_status.lower()
+            if acct_status and any(
+                tok in low_status
+                for tok in ("flagged", "suspended", "expired", "disabled", "banned", "inactive", "invalid")
+            ):
+                raise IndexerQuotaError(
+                    f"newznab account error: {acct_status}",
+                    code="101",
+                    scope="auth",
+                    cooldown_seconds=6 * 3600.0,
+                )
 
     results: list[ReleaseItem] = []
     for elem in root.iter():
@@ -441,6 +614,8 @@ def parse_newznab_xml(
                 indexer_id=indexer_id,
                 indexer_name=indexer_name,
                 password_reject_min=password_reject_min,
+                indexer_priority=indexer_priority,
+                indexer_cost=indexer_cost,
             )
         )
     return results
@@ -513,6 +688,29 @@ class _HttpConnPool:
         max_redirects: int = 3,
         require_public_host: bool = False,
     ) -> bytes:
+        payload, _ = self.get_bytes_with_headers(
+            url,
+            headers=headers,
+            max_bytes=max_bytes,
+            allow_redirects=allow_redirects,
+            error_prefix=error_prefix,
+            max_redirects=max_redirects,
+            require_public_host=require_public_host,
+        )
+        return payload
+
+    def get_bytes_with_headers(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str],
+        max_bytes: int,
+        allow_redirects: bool,
+        error_prefix: str = "upstream",
+        max_redirects: int = 3,
+        require_public_host: bool = False,
+        quota_scope: str = "api",
+    ) -> tuple[bytes, dict[str, str]]:
         current_url = url
         for _hop in range(max_redirects + 1):
             parsed = urllib.parse.urlsplit(current_url)
@@ -558,6 +756,7 @@ class _HttpConnPool:
                     raise UpstreamError(f"{error_prefix} request failed") from exc
 
                 status = resp.status
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
                 if 300 <= status < 400:
                     loc = resp.getheader("Location")
                     try:
@@ -571,19 +770,44 @@ class _HttpConnPool:
                     redirect_target = urllib.parse.urljoin(current_url, loc)
                     break
 
-                if status == 429 and not retried_429:
+                if status == 429:
                     retry_after_raw = resp.getheader("Retry-After") or ""
                     try:
                         conn.close()
                     except OSError:
                         pass
-                    retried_429 = True
+                    parsed_retry: float | None = None
                     try:
-                        wait_s = max(0.2, min(2.0, float(retry_after_raw.strip())))
+                        parsed_retry = float(retry_after_raw.strip())
                     except ValueError:
-                        wait_s = 0.75
-                    time.sleep(wait_s)
-                    continue
+                        parsed_retry = None
+                    if not retried_429 and parsed_retry is not None and 0.0 < parsed_retry <= 2.0:
+                        retried_429 = True
+                        time.sleep(max(0.15, parsed_retry))
+                        continue
+                    cooldown = (
+                        max(60.0, min(3600.0, parsed_retry))
+                        if parsed_retry is not None and parsed_retry > 2.0
+                        else 900.0
+                    )
+                    raise IndexerQuotaError(
+                        f"{error_prefix} HTTP 429",
+                        code="429",
+                        scope=quota_scope,
+                        cooldown_seconds=cooldown,
+                    )
+
+                if status in (401, 403):
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    raise IndexerQuotaError(
+                        f"{error_prefix} HTTP {status}",
+                        code=str(status),
+                        scope="auth",
+                        cooldown_seconds=6 * 3600.0,
+                    )
 
                 if status != 200:
                     try:
@@ -627,7 +851,7 @@ class _HttpConnPool:
                         conn.close()
                     except OSError:
                         pass
-                return payload
+                return payload, resp_headers
 
             if redirect_target is None:
                 raise UpstreamError(f"{error_prefix} request failed")
@@ -664,16 +888,22 @@ class UpstreamClient:
         max_json_bytes: int = 8 * 1024 * 1024,
         ssl_context: ssl.SSLContext | None = None,
         require_public_hosts: bool = False,
+        quota_store: CacheStore | None = None,
     ) -> None:
         self._cinemeta_base = cinemeta_base_url.rstrip("/")
         self._timeout = timeout_seconds
         self._max_nzb_bytes = max_nzb_bytes
         self._max_json_bytes = max_json_bytes
         self._require_public_hosts = require_public_hosts
+        self._quota_store = quota_store
         self._pool = _HttpConnPool(
             timeout=timeout_seconds,
             ssl_context=ssl_context,
             max_idle_per_origin=16,
+        )
+        self._search_executor = ThreadPoolExecutor(
+            max_workers=8,
+            thread_name_prefix="nzb-idx",
         )
         self._limiter_lock = threading.Lock()
         self._limiters: dict[str, RateLimiter] = {}
@@ -728,7 +958,59 @@ class UpstreamClient:
         raise UpstreamError(f"unknown indexer: {indexer_id}")
 
     def close(self) -> None:
+        self._search_executor.shutdown(wait=False, cancel_futures=True)
         self._pool.close()
+
+    def _sync_headers_to_quota(self, indexer: IndexerConfig, headers: dict[str, str]) -> dict[str, int]:
+        parsed = extract_quota_headers(headers)
+        if self._quota_store is not None and parsed:
+            self._quota_store.update_indexer_server_quota(
+                indexer.quota_key(),
+                api_current=parsed.get("api_current"),
+                api_limit=parsed.get("api_limit"),
+                grab_current=parsed.get("grab_current"),
+                grab_limit=parsed.get("grab_limit"),
+            )
+        rcode = headers.get("x-dnzb-rcode", "").strip()
+        if rcode and rcode != "200":
+            rtext = headers.get("x-dnzb-rtext", "").strip()
+            qerr = _classify_newznab_error(rcode, rtext, default_scope="api")
+            if qerr is not None:
+                if self._quota_store is not None:
+                    self._quota_store.set_indexer_cooldown(
+                        indexer.quota_key(),
+                        scope=qerr.scope,
+                        duration_seconds=qerr.cooldown_seconds,
+                        reason=f"header_{qerr.code}",
+                    )
+                raise qerr
+        return parsed
+
+    def _check_quota_or_raise(self, indexer: IndexerConfig, *, kind: str) -> None:
+        if self._quota_store is None:
+            return
+        daily_lim = indexer.daily_api_limit if kind == "api" else indexer.daily_grab_limit
+        allowed, reason = self._quota_store.can_use_indexer(
+            indexer.quota_key(),
+            kind=kind,
+            daily_limit=daily_lim,
+        )
+        if not allowed:
+            raise IndexerQuotaError(
+                f"indexer {indexer.name} skipped ({reason})",
+                code="local_quota",
+                scope=kind,
+                cooldown_seconds=0.0,
+            )
+
+    def _record_quota_error(self, indexer: IndexerConfig, err: IndexerQuotaError) -> None:
+        if self._quota_store is not None and err.cooldown_seconds > 0:
+            self._quota_store.set_indexer_cooldown(
+                indexer.quota_key(),
+                scope=err.scope,
+                duration_seconds=err.cooldown_seconds,
+                reason=err.code or err.scope,
+            )
 
     def _get_json(self, url: str, *, allow_redirects: bool = True, require_public: bool = False) -> dict[str, Any]:
         raw = self._pool.get_bytes(
@@ -775,11 +1057,15 @@ class UpstreamClient:
         params: dict[str, str],
         *,
         require_public: bool | None = None,
-    ) -> list[ReleaseItem]:
+        return_headers: bool = False,
+        bypass_quota_check: bool = False,
+    ) -> Any:
         limiter = self._limiter_for(indexer)
         enforce_public = self._require_public_hosts if require_public is None else require_public
 
-        def _do(limit_val: int) -> list[ReleaseItem]:
+        def _do(limit_val: int) -> tuple[list[ReleaseItem], dict[str, str]]:
+            if not bypass_quota_check:
+                self._check_quota_or_raise(indexer, kind="api")
             limiter.acquire()
             full_params = dict(params)
             full_params["extended"] = "1"
@@ -787,45 +1073,73 @@ class UpstreamClient:
             full_params["o"] = "json"
             full_params["apikey"] = indexer.apikey
             url = f"{indexer.api_endpoint}?{urllib.parse.urlencode(full_params)}"
-            raw = self._pool.get_bytes(
-                url,
-                headers={
-                    "Accept": "application/json, application/rss+xml, application/xml, text/xml",
-                    "Accept-Encoding": "gzip",
-                    "User-Agent": "NZBio/1.1",
-                },
-                max_bytes=self._max_json_bytes,
-                allow_redirects=False,
-                error_prefix="upstream",
-                require_public_host=enforce_public,
-            )
+            try:
+                raw, resp_headers = self._pool.get_bytes_with_headers(
+                    url,
+                    headers={
+                        "Accept": "application/json, application/rss+xml, application/xml, text/xml",
+                        "Accept-Encoding": "gzip",
+                        "User-Agent": "NZBio/1.1",
+                    },
+                    max_bytes=self._max_json_bytes,
+                    allow_redirects=False,
+                    error_prefix="upstream",
+                    require_public_host=enforce_public,
+                    quota_scope="api",
+                )
+            except IndexerQuotaError as exc:
+                self._record_quota_error(indexer, exc)
+                raise
+
+            if self._quota_store is not None:
+                self._quota_store.record_indexer_usage(
+                    indexer.quota_key(),
+                    kind="api",
+                    persist=(indexer.daily_api_limit > 0),
+                )
+            self._sync_headers_to_quota(indexer, resp_headers)
+
             stripped = raw.lstrip(b"\xef\xbb\xbf \t\r\n")
-            if stripped.startswith(b"<"):
-                return parse_newznab_xml(
-                    stripped,
+            try:
+                if stripped.startswith(b"<"):
+                    items = parse_newznab_xml(
+                        stripped,
+                        indexer_id=indexer.id,
+                        indexer_name=indexer.name,
+                        password_reject_min=indexer.password_reject_min,
+                        indexer_priority=indexer.priority,
+                        indexer_cost=indexer.cost_rank,
+                    )
+                    return items, resp_headers
+                try:
+                    parsed = json.loads(stripped.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise UpstreamError("upstream returned invalid JSON") from exc
+                if not isinstance(parsed, dict):
+                    raise UpstreamError("upstream JSON root must be an object")
+                items = parse_newznab_items(
+                    parsed,
                     indexer_id=indexer.id,
                     indexer_name=indexer.name,
                     password_reject_min=indexer.password_reject_min,
+                    indexer_priority=indexer.priority,
+                    indexer_cost=indexer.cost_rank,
                 )
-            try:
-                parsed = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise UpstreamError("upstream returned invalid JSON") from exc
-            if not isinstance(parsed, dict):
-                raise UpstreamError("upstream JSON root must be an object")
-            return parse_newznab_items(
-                parsed,
-                indexer_id=indexer.id,
-                indexer_name=indexer.name,
-                password_reject_min=indexer.password_reject_min,
-            )
+                return items, resp_headers
+            except IndexerQuotaError as exc:
+                self._record_quota_error(indexer, exc)
+                raise
 
         try:
-            return _do(indexer.limit)
+            items, hdrs = _do(indexer.limit)
+        except IndexerQuotaError:
+            raise
         except UpstreamError:
             if indexer.limit > 100:
-                return _do(100)
-            raise
+                items, hdrs = _do(100)
+            else:
+                raise
+        return (items, hdrs) if return_headers else items
 
     def _fanout_search(
         self,
@@ -838,19 +1152,47 @@ class UpstreamClient:
             return fn_for_indexer(indexers[0])
         merged: list[ReleaseItem] = []
         errors: list[Exception] = []
-        with ThreadPoolExecutor(max_workers=min(len(indexers), 6), thread_name_prefix="nzb-idx") as pool:
-            futs = [pool.submit(fn_for_indexer, idx) for idx in indexers]
-            for fut in futs:
-                try:
-                    merged.extend(fut.result())
-                except Exception as exc:
-                    errors.append(exc)
+        futs = [self._search_executor.submit(fn_for_indexer, idx) for idx in indexers]
+        for fut in futs:
+            try:
+                merged.extend(fut.result())
+            except Exception as exc:
+                errors.append(exc)
         if not merged and len(errors) == len(indexers):
             first = errors[0]
             if isinstance(first, UpstreamError):
                 raise first
             raise UpstreamError(str(first)) from first
         return merged
+
+    def search_movie_one_by_imdb(
+        self,
+        indexer: IndexerConfig,
+        imdb_id: str,
+        *,
+        require_public: bool | None = None,
+    ) -> list[ReleaseItem]:
+        return self._newznab_search_one(
+            indexer,
+            {"t": "movie", "imdbid": imdb_id[2:]},
+            require_public=require_public,
+        )
+
+    def search_movie_one_by_title(
+        self,
+        indexer: IndexerConfig,
+        meta: CinemetaMeta | None,
+        *,
+        require_public: bool | None = None,
+    ) -> list[ReleaseItem]:
+        if meta is None or not meta.title:
+            return []
+        query = f"{meta.title} {meta.year}".strip()
+        return self._newznab_search_one(
+            indexer,
+            {"t": "movie", "q": query},
+            require_public=require_public,
+        )
 
     def search_movie_by_imdb(
         self,
@@ -915,20 +1257,16 @@ class UpstreamClient:
         require_public: bool | None = None,
     ) -> list[ReleaseItem]:
         items: list[ReleaseItem] = []
-        if meta is not None and meta.tvdb_id:
-            items = self._newznab_search_one(
-                indexer,
-                {
-                    "t": "tvsearch",
-                    "tvdbid": meta.tvdb_id,
-                    "season": str(season),
-                    "ep": str(episode),
-                },
-                require_public=require_public,
-            )
-        if not items and imdb_id and indexer.id != "default":
-            # Many Newznab indexers (e.g. DrunkenSlug, NZBfinder, Prowlarr) also match tvsearch by imdbid.
+        low_url = indexer.base_url.lower()
+        prefers_imdb_tv = "drunkenslug" in low_url or "ninjacentral" in low_url
+        tight_api_cap = 0 < indexer.daily_api_limit <= 100
+        hits_used = 0
+
+        if prefers_imdb_tv and imdb_id and indexer.id != "default":
+            # DrunkenSlug & NinjaCentral support direct tvsearch by imdbid (which is always available
+            # from Stremio without relying on Cinemeta TVDB mappings) — saves hits on tight quotas.
             try:
+                hits_used += 1
                 items = self._newznab_search_one(
                     indexer,
                     {
@@ -939,14 +1277,80 @@ class UpstreamClient:
                     },
                     require_public=require_public,
                 )
+            except IndexerQuotaError:
+                return []
             except UpstreamError:
                 items = []
+
+        if not items and meta is not None and meta.tvdb_id:
+            if not (tight_api_cap and hits_used >= 2):
+                try:
+                    hits_used += 1
+                    items = self._newznab_search_one(
+                        indexer,
+                        {
+                            "t": "tvsearch",
+                            "tvdbid": meta.tvdb_id,
+                            "season": str(season),
+                            "ep": str(episode),
+                        },
+                        require_public=require_public,
+                    )
+                except IndexerQuotaError:
+                    return []
+                except UpstreamError:
+                    items = []
+
+        if not items and not prefers_imdb_tv and imdb_id and indexer.id != "default":
+            # Avoid burning a 3-query chain on tightly-capped indexers; fall straight to text query.
+            if not (tight_api_cap and hits_used >= 1):
+                try:
+                    hits_used += 1
+                    items = self._newznab_search_one(
+                        indexer,
+                        {
+                            "t": "tvsearch",
+                            "imdbid": imdb_id[2:] if imdb_id.startswith("tt") else imdb_id,
+                            "season": str(season),
+                            "ep": str(episode),
+                        },
+                        require_public=require_public,
+                    )
+                except IndexerQuotaError:
+                    return []
+                except UpstreamError:
+                    items = []
+
         if items or meta is None or not meta.title:
             return items
+        if tight_api_cap and hits_used >= 2:
+            return items
         query = f"{meta.title} S{season:02d}E{episode:02d}"
-        return self._newznab_search_one(
+        try:
+            return self._newznab_search_one(
+                indexer,
+                {"t": "tvsearch", "q": query},
+                require_public=require_public,
+            )
+        except IndexerQuotaError:
+            return []
+
+    def search_series_one(
+        self,
+        indexer: IndexerConfig,
+        season: int,
+        episode: int,
+        meta: CinemetaMeta | None,
+        *,
+        imdb_id: str = "",
+        require_public: bool | None = None,
+    ) -> list[ReleaseItem]:
+        return self._search_series_one(
             indexer,
-            {"t": "tvsearch", "q": query},
+            season,
+            episode,
+            meta,
+            imdb_id=imdb_id,
             require_public=require_public,
         )
 
@@ -1012,23 +1416,41 @@ class UpstreamClient:
         if not _is_valid_nzb_id(raw_id):
             raise InvalidNzbError("invalid nzb_id")
         indexer = self._resolve_indexer(idx_id, indexers=indexers)
+        self._check_quota_or_raise(indexer, kind="grab")
         self._limiter_for(indexer).acquire()
         enforce_public = self._require_public_hosts if require_public is None else require_public
         query = urllib.parse.urlencode({"t": "get", "id": raw_id, "apikey": indexer.apikey})
         url = f"{indexer.api_endpoint}?{query}"
-        payload = self._pool.get_bytes(
-            url,
-            headers={
-                "Accept": "application/x-nzb, application/xml, text/xml",
-                "Accept-Encoding": "gzip",
-                "User-Agent": "NZBio/1.1",
-            },
-            max_bytes=self._max_nzb_bytes,
-            allow_redirects=False,
-            error_prefix="nzb download",
-            require_public_host=enforce_public,
-        )
-        return validate_nzb_payload(payload)
+        try:
+            payload, resp_headers = self._pool.get_bytes_with_headers(
+                url,
+                headers={
+                    "Accept": "application/x-nzb, application/xml, text/xml",
+                    "Accept-Encoding": "gzip",
+                    "User-Agent": "NZBio/1.1",
+                },
+                max_bytes=self._max_nzb_bytes,
+                allow_redirects=False,
+                error_prefix="nzb download",
+                require_public_host=enforce_public,
+                quota_scope="grab",
+            )
+        except IndexerQuotaError as exc:
+            self._record_quota_error(indexer, exc)
+            raise
+        self._sync_headers_to_quota(indexer, resp_headers)
+        try:
+            validated = validate_nzb_payload(payload)
+        except IndexerQuotaError as exc:
+            self._record_quota_error(indexer, exc)
+            raise
+        if self._quota_store is not None:
+            self._quota_store.record_indexer_usage(
+                indexer.quota_key(),
+                kind="grab",
+                persist=(indexer.daily_grab_limit > 0),
+            )
+        return validated
 
     def test_indexer(
         self,
@@ -1036,9 +1458,9 @@ class UpstreamClient:
         *,
         require_public: bool = False,
     ) -> tuple[bool, str]:
-        """Verify Newznab endpoint connectivity and API key validity using a minimal query."""
+        """Verify Newznab endpoint connectivity, API key validity, and report any detected quota headers."""
         try:
-            items = self._newznab_search_one(
+            items, resp_headers = self._newznab_search_one(
                 IndexerConfig(
                     id=indexer.id,
                     name=indexer.name,
@@ -1048,11 +1470,38 @@ class UpstreamClient:
                     rate_limit_per_second=indexer.rate_limit_per_second,
                     rate_limit_burst=indexer.rate_limit_burst,
                     password_reject_min=indexer.password_reject_min,
+                    priority=indexer.priority,
+                    daily_api_limit=indexer.daily_api_limit,
+                    daily_grab_limit=indexer.daily_grab_limit,
+                    health_mode=indexer.health_mode,
+                    allow_prewarm=indexer.allow_prewarm,
                 ),
                 {"t": "movie", "imdbid": "0133093"},
                 require_public=require_public,
+                return_headers=True,
+                bypass_quota_check=True,
             )
-            return True, f"Connected ({len(items)} sample result{'s' if len(items) != 1 else ''})"
+            if self._quota_store is not None:
+                self._quota_store.clear_indexer_cooldown(indexer.quota_key())
+            quota_hdrs = extract_quota_headers(resp_headers)
+            parts = [f"{len(items)} sample result{'s' if len(items) != 1 else ''}"]
+            if "api_limit" in quota_hdrs:
+                cur = quota_hdrs.get("api_current")
+                parts.append(
+                    f"API {cur}/{quota_hdrs['api_limit']}" if cur is not None else f"API limit {quota_hdrs['api_limit']}"
+                )
+            if "grab_limit" in quota_hdrs:
+                cur = quota_hdrs.get("grab_current")
+                parts.append(
+                    f"Grabs {cur}/{quota_hdrs['grab_limit']}" if cur is not None else f"Grab limit {quota_hdrs['grab_limit']}"
+                )
+            return True, f"Connected ({' · '.join(parts)})"
+        except IndexerQuotaError as exc:
+            if exc.scope == "auth":
+                return False, "Invalid API key, expired trial, or account suspended"
+            if exc.scope == "grab":
+                return False, "Indexer daily download/grab limit reached"
+            return False, "Indexer API rate/daily limit reached"
         except UpstreamError as exc:
             msg = str(exc)
             if "error" in msg.lower():
