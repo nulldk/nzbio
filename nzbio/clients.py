@@ -772,8 +772,15 @@ class _HttpConnPool:
         require_public_host: bool = False,
         quota_scope: str = "api",
         proxy_url: str = "",
+        same_origin_redirects_only: bool = False,
     ) -> tuple[bytes, dict[str, str]]:
         current_url = url
+        initial_parsed = urllib.parse.urlsplit(url)
+        initial_origin = (
+            initial_parsed.scheme.lower(),
+            (initial_parsed.hostname or "").lower(),
+            initial_parsed.port or (443 if initial_parsed.scheme.lower() == "https" else 80),
+        )
         for _hop in range(max_redirects + 1):
             parsed = urllib.parse.urlsplit(current_url)
             scheme = parsed.scheme.lower()
@@ -834,6 +841,15 @@ class _HttpConnPool:
                     if not loc:
                         raise UpstreamError(f"{error_prefix} HTTP {status}")
                     redirect_target = urllib.parse.urljoin(current_url, loc)
+                    if same_origin_redirects_only:
+                        target_parsed = urllib.parse.urlsplit(redirect_target)
+                        target_origin = (
+                            target_parsed.scheme.lower(),
+                            (target_parsed.hostname or "").lower(),
+                            target_parsed.port or (443 if target_parsed.scheme.lower() == "https" else 80),
+                        )
+                        if target_origin != initial_origin:
+                            raise RedirectBlockedError(f"cross-origin redirect {status} blocked")
                     break
 
                 if status == 429:
@@ -1506,7 +1522,9 @@ class UpstreamClient:
                     "User-Agent": "NZBio/1.1",
                 },
                 max_bytes=self._max_nzb_bytes,
-                allow_redirects=False,
+                allow_redirects=True,
+                same_origin_redirects_only=True,
+                max_redirects=2,
                 error_prefix="nzb download",
                 require_public_host=enforce_public,
                 quota_scope="grab",
