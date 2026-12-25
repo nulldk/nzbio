@@ -276,20 +276,21 @@ def _read_bounded_gzip(response: Any, max_bytes: int) -> bytes:
 
 def _extract_attr_map(item: dict[str, Any]) -> dict[str, str]:
     attrs: dict[str, str] = {}
-    raw_attrs = item.get("attr")
-    if isinstance(raw_attrs, dict):
-        raw_attrs = [raw_attrs]
-    if not isinstance(raw_attrs, list):
-        return attrs
-    for entry in raw_attrs:
-        if not isinstance(entry, dict):
+    for attr_key in ("attr", "newznab:attr", "torznab:attr"):
+        raw_attrs = item.get(attr_key)
+        if isinstance(raw_attrs, dict):
+            raw_attrs = [raw_attrs]
+        if not isinstance(raw_attrs, list):
             continue
-        inner = entry.get("@attributes")
-        source = inner if isinstance(inner, dict) else entry
-        name = source.get("name")
-        value = source.get("value")
-        if isinstance(name, str) and value is not None:
-            attrs[name.lower()] = str(value)
+        for entry in raw_attrs:
+            if not isinstance(entry, dict):
+                continue
+            inner = entry.get("@attributes")
+            source = inner if isinstance(inner, dict) else entry
+            name = source.get("name") if "name" in source else source.get("_name")
+            value = source.get("value") if "value" in source else source.get("_value")
+            if isinstance(name, str) and value is not None:
+                attrs[name.lower()] = str(value)
     return attrs
 
 
@@ -339,7 +340,9 @@ def _extract_size(item: dict[str, Any], attrs: dict[str, str]) -> int:
         enc_attrs = enclosure.get("@attributes")
         if isinstance(enc_attrs, dict):
             candidates.append(enc_attrs.get("length"))
+            candidates.append(enc_attrs.get("_length"))
         candidates.append(enclosure.get("length"))
+        candidates.append(enclosure.get("_length"))
     candidates.append(item.get("size"))
     for candidate in candidates:
         if candidate is None:
